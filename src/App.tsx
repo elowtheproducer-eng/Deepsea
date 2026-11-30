@@ -1,8 +1,11 @@
 /**
- * Deep Ocean Explorer — Root Orchestrator (v2.2 Redmi Note 13 Pro+ 5G + v2.1 Touch & Visuals)
- * Single tile-friendly WebGL2 render pass, floating-origin world coords,
- * GPU geometry clipmap terrain, Analytic Beam scatter, Gerstner sea surface + Snell's window,
- * off-thread SpawnWorker & TileWorker, DensityGovernor divisor pacing, and zero-GC loop.
+ * Deep Ocean Explorer — Root Orchestrator.
+ * - Floating-origin world coords, crack-free GPU geometry clipmap terrain + triplanar detail
+ * - GPU seabed disturbance simulation (WebGPU compute + WebGL2 ping-pong) + sediment plumes
+ * - Clipmap-density radial Gerstner sea surface + smooth -2m..+2m breach transition
+ * - Layered instanced reef/kelp/impostors + GPU boid fish schools
+ * - Quality-gated HDR post-processing pipeline (AO, bloom, DOF, chromatic aberration, ACES)
+ * - Off-thread SpawnWorker & TileWorker, DensityGovernor divisor pacing, and zero-GC loop.
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -18,14 +21,24 @@ import {
   rebaseOriginIfNeeded,
   STATE,
 } from './core/state';
-import { computeReach, deriveMinCell, getWaterKdMultiplier, speedFromSlider, sunlightBlueAtDepth } from './core/reach';
+import {
+  computeReach,
+  deriveMinCell,
+  getDepthZone,
+  getWaterKdMultiplier,
+  speedFromSlider,
+  sunlightBlueAtDepth,
+} from './core/reach';
 import { localMetersToLatLon } from './world/coords';
 import { heightAt } from './terrain/heightfield';
 import { ClipmapTerrain } from './terrain/clipmap';
+import { createDetailTextureSet } from './terrain/proceduralTextures';
 import { OceanRenderer } from './ocean/oceanRenderer';
 import { createWaterUniforms } from './shaders/waterCommon.glsl';
 import { HeroWreckObject, WreckSpec } from './features/wreckGenerator';
 import { LifeSystem } from './life/lifeSystem';
+import { SeabedDisturbanceSystem } from './gpu/seabedSimulation';
+import { OceanPostPipeline } from './post/postPipeline';
 import { OceanAudioEngine } from './audio/oceanAudio';
 import { attachTouchAndKeyboardControls, triggerHaptic } from './input/touchControls';
 import { TouchHud } from './ui/TouchHud';
@@ -65,11 +78,17 @@ const _torchDir = new THREE.Vector3();
 const _forward = new THREE.Vector3();
 const _right = new THREE.Vector3();
 const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
+const _bufSize = new THREE.Vector2();
 
 function computeVerticalFovDeg(hFovDeg: number, aspect: number): number {
   const halfH = THREE.MathUtils.degToRad(hFovDeg) * 0.5;
   const halfV = Math.atan(Math.tan(halfH) / Math.max(0.5, aspect));
   return THREE.MathUtils.radToDeg(halfV * 2);
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
 }
 
 export default function App() {
@@ -140,16 +159,7 @@ export default function App() {
     if (!container) return;
     input.lastTouchMs = performance.now();
 
-    // Software WebGL probe (SwiftShader / llvmpipe / headless Chromium guard)
-    const isSoftwareGl = (() => {
-      const probe = document.createElement('canvas').getContext('webgl2');
-      if (!probe) return true;
-      const ext = probe.getExtension('WEBGL_debug_renderer_info');
-      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : probe.RENDERER;
-      const gpu = String(probe.getParameter(param) ?? '');
-      probe.getExtension('WEBGL_lose_context')?.loseContext();
-      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
-    })();
+    const isSoftwareGl = governor.gpuInfo.isSoftwareGl;
 
     const getViewportSize = () => ({
       w: Math.max(1, container.clientWidth || window.innerWidth || 915),
@@ -174,21 +184,6 @@ export default function App() {
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.info.autoReset = false;
 
-    const applyRendererResolution = () => {
-      const { w, h } = getViewportSize();
-      const dpr = isSoftwareGl
-        ? 1
-        : Math.min(window.devicePixelRatio || 1, 2.0) * governor.renderScale;
-      renderer.setPixelRatio(Math.max(0.5, dpr));
-      renderer.setSize(w, h, false);
-    };
-    applyRendererResolution();
-
-    renderer.domElement.style.width = '100%';
-    renderer.domElement.style.height = '100%';
-    renderer.domElement.style.display = 'block';
-    container.appendChild(renderer.domElement);
-
     const scene = new THREE.Scene();
     scene.matrixWorldAutoUpdate = false;
 
@@ -202,12 +197,53 @@ export default function App() {
     );
 
     const waterUniforms = createWaterUniforms();
+    const detailTextures = createDetailTextureSet();
+    waterUniforms.uSandDetailMap.value = detailTextures.sandDetailMap;
+    waterUniforms.uRockDetailMap.value = detailTextures.rockDetailMap;
+    waterUniforms.uCoralDetailMap.value = detailTextures.coralDetailMap;
+
+    const initialPreset = governor.getQualityPreset();
     const clipmap = new ClipmapTerrain(waterUniforms);
     scene.add(clipmap.root);
 
-    const ocean = new OceanRenderer(scene, waterUniforms, governor.snowCount);
+    const ocean = new OceanRenderer(
+      scene,
+      waterUniforms,
+      initialPreset.snowCount,
+      initialPreset.waveCount,
+      initialPreset.oceanGridSegments,
+      initialPreset.beamSteps,
+      initialPreset.godRaySteps
+    );
     const life = new LifeSystem(waterUniforms);
     scene.add(life.group);
+
+    const disturbance = new SeabedDisturbanceSystem(
+      scene,
+      waterUniforms,
+      isSoftwareGl,
+      initialPreset.plumeParticles
+    );
+
+    const postPipeline = new OceanPostPipeline(renderer, scene, camera);
+
+    const applyRendererResolution = () => {
+      const { w, h } = getViewportSize();
+      const preset = governor.getQualityPreset();
+      const dpr = isSoftwareGl
+        ? 1
+        : Math.min(window.devicePixelRatio || 1, preset.maxDpr) * governor.renderScale;
+      renderer.setPixelRatio(Math.max(0.5, dpr));
+      renderer.setSize(w, h, false);
+      renderer.getDrawingBufferSize(_bufSize);
+      postPipeline.resize(_bufSize.x, _bufSize.y);
+    };
+    applyRendererResolution();
+
+    renderer.domElement.style.width = '100%';
+    renderer.domElement.style.height = '100%';
+    renderer.domElement.style.display = 'block';
+    container.appendChild(renderer.domElement);
 
     // Hero Wrecks (built once, positioned relative to camera when nearby)
     const wrecks = WRECK_SPECS.map((spec) => {
@@ -268,7 +304,7 @@ export default function App() {
       audio.unlock();
     });
 
-    // Wake Lock helper for Redmi screen-on during dives
+    // Wake Lock helper for screen-on during dives
     let wakeLock: WakeLockSentinel | null = null;
     const requestWakeLock = async () => {
       try {
@@ -298,8 +334,29 @@ export default function App() {
     window.addEventListener('resize', onResize);
     window.addEventListener('orientationchange', onResize);
 
-    // Wire actions for UI panels
     let simTimeSec = 0;
+    const renderActivePass = (usePost: boolean) => {
+      if (usePost) {
+        const preset = governor.getQualityPreset();
+        postPipeline.render({
+          preset,
+          camera,
+          timeSec: simTimeSec,
+          camRelSeaLevel: STATE.cam.h - STATE.view.seaLevel,
+          breachBlend: waterUniforms.uBreachBlend.value,
+          breachWetness: STATE.breachWetness,
+          pitchRad: STATE.cam.pitch,
+          aoStrength: CONFIG.aoStrength,
+          bloomStrength: CONFIG.bloomStrength,
+          dofStrength: CONFIG.dofStrength,
+          chromaticAberration: CONFIG.chromaticAberration,
+        });
+      } else {
+        renderer.render(scene, camera);
+      }
+    };
+
+    // Wire actions for UI panels
     actionsRef.current = {
       unlockAudio: () => audio.unlock(),
       triggerSonar: () => {
@@ -327,7 +384,9 @@ export default function App() {
         triggerHaptic(10);
       },
       takePhoto: () => {
-        renderer.render(scene, camera);
+        const preset = governor.getQualityPreset();
+        const usePost = postPipeline.shouldUsePost(preset, isSoftwareGl, STATE.overlays.disablePost);
+        renderActivePass(usePost);
         const srcCanvas = renderer.domElement;
         const out = document.createElement('canvas');
         out.width = srcCanvas.width;
@@ -365,6 +424,7 @@ export default function App() {
     let lastSimMs = performance.now();
     let lastTileQueryMs = 0;
     let lastRenderScale = governor.renderScale;
+    let lastQualityTier = governor.activeQuality;
     let wasUnderwater = STATE.cam.h < STATE.view.seaLevel;
     let darkAdaptTimer = 0;
     let lastSoakMinute = 0;
@@ -402,7 +462,6 @@ export default function App() {
       lastSimMs = nowMs;
       simTimeSec += dt;
 
-      // Sync audio enable setting
       audio.setEnabled(STATE.settings.audio);
 
       // Process one-shot toggles
@@ -459,13 +518,14 @@ export default function App() {
       const moveStrafe = input.move.x;
       const moveVert = input.vert;
 
-      let vx = (_forward.x * moveForward + _right.x * moveStrafe) * speedMs;
-      let vz = (_forward.z * moveForward + _right.z * moveStrafe) * speedMs;
+      const vx = (_forward.x * moveForward + _right.x * moveStrafe) * speedMs;
+      const vz = (_forward.z * moveForward + _right.z * moveStrafe) * speedMs;
       let vy = (_forward.y * moveForward + moveVert) * speedMs;
+
+      const groundY = heightAt(STATE.camEast, STATE.camNorth, STATE.originLat, STATE.originLon, 6);
 
       // Proximity Brake near seabed (when enabled and not in WARP)
       if (STATE.proximityBrake && !isWarp) {
-        const groundY = heightAt(STATE.camEast, STATE.camNorth, STATE.originLat, STATE.originLon, 6);
         const clearance = STATE.cam.h - groundY;
         if (clearance < 8.0 && vy < 0) {
           const factor = Math.max(0, (clearance - 1.4) / 6.6);
@@ -486,10 +546,20 @@ export default function App() {
       const isUnderwater = depthM > 0;
       if (isUnderwater !== wasUnderwater) {
         wasUnderwater = isUnderwater;
+        if (!isUnderwater) {
+          STATE.breachWetness = 1.0;
+        }
         audio.playBreach(isUnderwater);
         triggerHaptic([16, 30, 16]);
       }
-      audio.updateDepth(depthM);
+      if (!isUnderwater) {
+        STATE.breachWetness = Math.max(0, STATE.breachWetness - dt * 0.36);
+      } else {
+        STATE.breachWetness = Math.max(0, STATE.breachWetness - dt * 1.4);
+      }
+
+      // Smooth -2m..+2m sea-level transition blend (0 = underwater, 1 = above water)
+      const breachBlend = smoothstep(-2.0, 2.0, STATE.cam.h - STATE.view.seaLevel);
 
       // Update expanding sonar ring
       if (STATE.sonar.active) {
@@ -515,8 +585,11 @@ export default function App() {
       STATE.reach = reach;
 
       // Update camera far plane to stay tight to reach + sky
-      camera.far = Math.max(600, Math.min(8500, reach.coarse * 2.2 + 500));
+      camera.far = Math.max(700, Math.min(8500, reach.coarse * 2.4 + 550));
       camera.updateProjectionMatrix();
+
+      const preset = governor.getQualityPreset();
+      const usePost = postPipeline.shouldUsePost(preset, isSoftwareGl, STATE.overlays.disablePost);
 
       // Update shared WATER uniforms
       const kdMult = getWaterKdMultiplier(STATE.view.waterType);
@@ -530,22 +603,22 @@ export default function App() {
         .set(Math.cos(sunTheta) * 0.65, Math.max(-0.4, Math.sin(sunTheta)), 0.38)
         .normalize();
 
-      const sunSurface = Math.max(0.03, Math.sin(sunTheta) * 0.95 + 0.05);
-      waterUniforms.uSunColorAtDepth.value.set(sunSurface, sunSurface * 0.98, sunSurface * 0.94);
+      const sunSurface = Math.max(0.04, Math.sin(sunTheta) * 1.05 + 0.08);
+      waterUniforms.uSunColorAtDepth.value.set(sunSurface, sunSurface * 0.98, sunSurface * 0.95);
 
       if (STATE.view.waterType === 'Coastal') {
-        waterUniforms.uWaterScatterColor.value.set(0.02, 0.14, 0.13);
+        waterUniforms.uWaterScatterColor.value.set(0.032, 0.22, 0.19);
       } else if (STATE.view.waterType === 'Murky') {
-        waterUniforms.uWaterScatterColor.value.set(0.04, 0.11, 0.07);
+        waterUniforms.uWaterScatterColor.value.set(0.06, 0.14, 0.08);
       } else {
-        waterUniforms.uWaterScatterColor.value.set(0.014, 0.09, 0.17);
+        waterUniforms.uWaterScatterColor.value.set(0.025, 0.19, 0.31);
       }
 
       waterUniforms.uReachOmni.value = reach.omni;
       waterUniforms.uReachCone.value = reach.cone;
       waterUniforms.uReachCoarse.value = reach.coarse;
 
-      // Torch position offset slightly down-right from eyes so backscatter cone reads with volume
+      // Torch position offset slightly down-right from eyes
       _torchPos.set(0.32, -0.28, -0.15).applyQuaternion(camera.quaternion);
       _torchPos.y += STATE.cam.h;
       _torchDir.set(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
@@ -578,7 +651,9 @@ export default function App() {
 
       waterUniforms.uSnowDensity.value = CONFIG.snowDensity;
       waterUniforms.uCausticsEnabled.value =
-        governor.caustics && depthM < 45 && depthM > -5 ? 1.0 : 0.0;
+        governor.caustics && depthM < 62 && depthM > -5 ? 1.0 : 0.0;
+      waterUniforms.uCausticIntensity.value = CONFIG.causticIntensity;
+      waterUniforms.uGodRayIntensity.value = CONFIG.godRayIntensity;
       waterUniforms.uSonarActive.value = STATE.sonar.active ? 1.0 : 0.0;
       waterUniforms.uSonarOrigin.value.set(
         STATE.sonar.originX - STATE.camEast,
@@ -599,16 +674,39 @@ export default function App() {
       waterUniforms.uDarknessFidelity.value = CONFIG.darknessFidelity;
       waterUniforms.uWaveSteepness.value = CONFIG.waveSteepness;
       waterUniforms.uSpeedFactor.value = Math.min(1, speedMs / 30);
+      waterUniforms.uExposure.value = CONFIG.exposure;
+      waterUniforms.uLinearHdrOutput.value = usePost ? 1.0 : 0.0;
+      waterUniforms.uBreachBlend.value = breachBlend;
+      waterUniforms.uBreachWetness.value = STATE.breachWetness;
+      waterUniforms.uDetailMapsEnabled.value =
+        preset.detailMaps && !STATE.overlays.disableMicroDetail ? 1.0 : 0.0;
+      waterUniforms.uDebugSeamView.value = STATE.overlays.seamView ? 1.0 : 0.0;
+      waterUniforms.uDebugDisturbanceView.value = STATE.overlays.disturbanceView ? 1.0 : 0.0;
 
-      // Apply stepped Governor LOD changes cleanly
-      if (Math.abs(lastRenderScale - governor.renderScale) > 0.01) {
+      // Sync Quality Tier & Governor LOD changes cleanly
+      if (
+        Math.abs(lastRenderScale - governor.renderScale) > 0.01 ||
+        lastQualityTier !== governor.activeQuality
+      ) {
         lastRenderScale = governor.renderScale;
+        lastQualityTier = governor.activeQuality;
         applyRendererResolution();
       }
-      clipmap.rebuild(governor.clipmapN, governor.clipmapRings, governor.beamSteps);
-      ocean.setBeamSteps(governor.beamSteps);
+      clipmap.rebuild(
+        governor.clipmapN,
+        governor.clipmapRings,
+        governor.beamSteps,
+        preset.godRaySteps
+      );
+      ocean.setQualityConfig(
+        preset.waveCount,
+        preset.oceanGridSegments,
+        governor.beamSteps,
+        preset.godRaySteps
+      );
       ocean.setSnowCount(governor.snowCount);
       ocean.setSnowVisible(!STATE.overlays.disableSnow && !isWarp);
+      disturbance.setPlumeLimit(preset.plumeParticles);
 
       const minCell = deriveMinCell(Math.max(0, depthM), governor.targetFps);
       clipmap.update({
@@ -631,7 +729,7 @@ export default function App() {
         isWarp,
       });
 
-      ocean.update(camera, STATE.camEast, STATE.camNorth, STATE.cam.h);
+      ocean.update(camera, STATE.camEast, STATE.camNorth, STATE.cam.h, STATE.cam.pitch);
 
       life.update({
         timeSec: simTimeSec,
@@ -641,6 +739,8 @@ export default function App() {
         originLat: STATE.originLat,
         originLon: STATE.originLon,
         reachMeters: reach.coarse,
+        maxSpawnRadiusM: preset.maxSpawnRadiusM,
+        spawnScale: preset.spawnScale,
         timeOfDay: STATE.view.timeOfDay,
         seed: CONFIG.seed,
         showActors: !STATE.overlays.disableActors,
@@ -648,6 +748,33 @@ export default function App() {
         showTorchGizmo: STATE.overlays.torchGizmo,
         camera,
         isWarp,
+      });
+
+      // Step GPU Seabed Disturbance Simulation + Sediment Plumes
+      disturbance.beginFrame(STATE.camEast, STATE.camNorth);
+      if (!isWarp && preset.seabedDisturbance) {
+        life.feedDisturbers(disturbance, simTimeSec, STATE.camEast, STATE.camNorth);
+      }
+      disturbance.step(
+        renderer,
+        dt,
+        simTimeSec,
+        STATE.camEast,
+        STATE.camNorth,
+        STATE.cam.h,
+        groundY,
+        Math.hypot(vx, vz) + Math.abs(vy),
+        preset.seabedDisturbance && !isWarp
+      );
+      STATE.disturbanceIntensity = disturbance.currentIntensity;
+      STATE.computeBackend = disturbance.computeBackendLabel;
+
+      audio.updateTelemetry({
+        depthM,
+        zoneName: getDepthZone(depthM),
+        speedMs,
+        breachBlend,
+        disturbanceIntensity: STATE.disturbanceIntensity,
       });
 
       // Position Hero Wrecks when within 6 km
@@ -664,7 +791,7 @@ export default function App() {
             STATE.originLon,
             6
           );
-          w.setRelativePosition(rel.east, seabedY - 1.5, rel.north, STATE.cam.h);
+          w.setRelativePosition(rel.east, seabedY - 1.5, rel.north, STATE.cam.h, STATE.camEast, STATE.camNorth);
         } else {
           w.group.visible = false;
         }
@@ -691,15 +818,14 @@ export default function App() {
             originLon: STATE.originLon,
           });
         } else {
-          const groundY = heightAt(STATE.camEast, STATE.camNorth, STATE.originLat, STATE.originLon, 6);
           STATE.seabedDepthM = STATE.view.seaLevel - groundY;
         }
       }
 
-      // Single tile-friendly render pass
+      // Render active pipeline (HDR + Post-FX or Direct WebGL2)
       renderer.info.reset();
       const submitStart = performance.now();
-      renderer.render(scene, camera);
+      renderActivePass(usePost);
       const submitMs = performance.now() - submitStart;
       const frameMs = performance.now() - frameStart;
 
@@ -709,6 +835,7 @@ export default function App() {
       STATE.activeRings = clipmap.activeRingsCount;
       STATE.visibleSectors = clipmap.visibleSectorsCount;
       STATE.cell0Meters = clipmap.cell0Meters;
+      STATE.spawnedCounts = { ...life.countsSummary };
 
       // Record 1-minute thermal soak log
       const minute = Math.floor((nowMs - STATE.sessionStartMs) / 60000);
@@ -726,6 +853,9 @@ export default function App() {
             cell0Meters: STATE.cell0Meters,
             reachOmni: reach.omni,
             reachCone: reach.cone,
+            spawnedCounts: STATE.spawnedCounts,
+            disturbanceIntensity: STATE.disturbanceIntensity,
+            computeBackend: STATE.computeBackend,
           }).fps,
           emaFrameMs: governor.emaFrameMs,
           emaSubmitMs: governor.emaSubmitMs,
@@ -796,6 +926,9 @@ export default function App() {
       wakeLock?.release().catch(() => {});
       tileWorker?.terminate();
       audio.dispose();
+      postPipeline.dispose();
+      disturbance.dispose();
+      detailTextures.dispose();
       clipmap.dispose();
       ocean.dispose();
       life.dispose();

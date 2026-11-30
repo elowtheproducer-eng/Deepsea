@@ -1,5 +1,7 @@
 export type SpeedModeName = 'CRAWL' | 'CRUISE' | 'WARP';
 export type DeviceModeName = 'Balanced' | 'Detail' | 'Max' | 'Cool';
+export type QualityTier = 'Low' | 'Medium' | 'High';
+export type QualitySetting = 'Auto' | QualityTier;
 export type WaterType = 'Clear' | 'Coastal' | 'Murky';
 export type UnitsMode = 'metric' | 'imperial';
 
@@ -87,6 +89,38 @@ export interface DeviceBudget {
   maxDpr: number;
 }
 
+export interface QualityPreset {
+  tier: QualityTier;
+  waveCount: number;
+  oceanGridSegments: number;
+  clipmapN: number;
+  clipmapRings: number;
+  beamSteps: 0 | 4 | 6;
+  godRaySteps: 0 | 4 | 6;
+  snowCount: number;
+  plumeParticles: number;
+  detailMaps: boolean;
+  postProcessing: boolean;
+  aoEnabled: boolean;
+  bloomEnabled: boolean;
+  dofEnabled: boolean;
+  chromaticAberration: boolean;
+  seabedDisturbance: boolean;
+  spawnScale: number;
+  maxSpawnRadiusM: number;
+  maxDpr: number;
+}
+
+export interface GpuCapabilityInfo {
+  detectedTier: QualityTier;
+  rendererName: string;
+  isSoftwareGl: boolean;
+  hasWebGPU: boolean;
+  computeBackend: 'WebGPU Compute' | 'WebGL2 GPU Ping-Pong';
+  maxTextureSize: number;
+  cores: number;
+}
+
 export interface PointerVisual {
   id: number;
   role: 'stick' | 'lever' | 'look';
@@ -121,6 +155,9 @@ export interface GovernorTelemetry {
   tickHz: number;
   bottleneck: 'BALANCED' | 'CPU' | 'GPU';
   mode: DeviceModeName;
+  qualitySetting: QualitySetting;
+  activeQuality: QualityTier;
+  computeBackend: 'WebGPU Compute' | 'WebGL2 GPU Ping-Pong';
   renderScale: number;
   emaFrameMs: number;
   emaSubmitMs: number;
@@ -133,6 +170,15 @@ export interface GovernorTelemetry {
   cell0Meters: number;
   reachOmni: number;
   reachCone: number;
+  spawnedCounts: {
+    rocks: number;
+    corals: number;
+    kelp: number;
+    small: number;
+    impostors: number;
+    fish: number;
+  };
+  disturbanceIntensity: number;
 }
 
 export interface HudSnapshot {
@@ -173,10 +219,13 @@ export interface HudSnapshot {
     torchGizmo: boolean;
     pointerVis: boolean;
     wireframe: boolean;
+    seamView: boolean;
+    disturbanceView: boolean;
     disableMicroDetail: boolean;
     disableSnow: boolean;
     disableTorchVolume: boolean;
     disableActors: boolean;
+    disablePost: boolean;
   };
   governor: GovernorTelemetry;
   pointers: PointerVisual[];

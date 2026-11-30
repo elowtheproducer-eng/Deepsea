@@ -1,7 +1,7 @@
 /**
  * Parametric Hero Wreck generator (Blueprint §7.2.1 & v2.1 §4.5 U6).
  * Composite multi-part hull + superstructure + instanced greebles (ribs, rails, hatches, rusticles)
- * shaded with the shared WATER + Analytic Beam shader (no external .glb dependencies).
+ * shaded with PBR Underwater Optics + Triplanar Rust/Steel Detail Maps.
  */
 
 import * as THREE from 'three';
@@ -9,6 +9,7 @@ import { DeterministicRng } from '../core/hash';
 import {
   WATER_UNIFORMS_GLSL,
   WATER_SHADE_GLSL,
+  PROCEDURAL_NOISE_GLSL,
   WaterUniforms,
   buildAnalyticBeamGlsl,
 } from '../shaders/waterCommon.glsl';
@@ -31,7 +32,8 @@ function createWreckMaterial(waterUniforms: WaterUniforms, beamSteps: 0 | 4 | 6,
     uniforms: {
       ...waterUniforms,
       uBaseColor: { value: new THREE.Color(isRusticle ? 0x6b2f16 : 0x3b2a22) },
-      uAccentColor: { value: new THREE.Color(isRusticle ? 0x8a3b18 : 0x52392c) },
+      uAccentColor: { value: new THREE.Color(isRusticle ? 0x8a3b18 : 0x563e30) },
+      uCamWorldXZ: { value: new THREE.Vector2() },
       uCamWorldY: { value: 0 },
     },
     vertexShader: /* glsl */ `
@@ -64,6 +66,7 @@ void main() {
     fragmentShader: /* glsl */ `
 precision mediump float;
 ${WATER_UNIFORMS_GLSL}
+${PROCEDURAL_NOISE_GLSL}
 ${buildAnalyticBeamGlsl(beamSteps)}
 ${WATER_SHADE_GLSL}
 
@@ -72,16 +75,29 @@ in vec4 vB;
 in vec4 vC;
 uniform mediump vec3 uBaseColor;
 uniform mediump vec3 uAccentColor;
+uniform highp vec2 uCamWorldXZ;
+uniform sampler2D uRockDetailMap;
 out vec4 fragColor;
 
 void main() {
   mediump vec3 N = normalize(vA.xyz);
-  mediump vec3 albedo = mix(uBaseColor, uAccentColor, vA.w);
+  highp vec2 worldXZ = vB.xz + uCamWorldXZ;
+  mediump float rustPatch = fbm4(worldXZ * 0.25 + vec2(vC.x * 0.4));
+  mediump vec3 albedo = mix(uBaseColor, uAccentColor, clamp(vA.w * 0.5 + rustPatch * 0.7, 0.0, 1.0));
+  mediump float roughness = mix(0.42, 0.82, rustPatch);
+
+  if (uDetailMapsEnabled > 0.5) {
+    mediump vec4 det = texture(uRockDetailMap, worldXZ * 0.35 + vec2(vC.x * 0.2));
+    N = normalize(N + vec3(det.r * 2.0 - 1.0, 0.0, det.g * 2.0 - 1.0) * 0.35);
+    roughness = clamp(det.b * 0.9, 0.25, 0.92);
+    albedo *= mix(0.75, 1.15, det.a);
+  }
+
   // Upward-facing surfaces collect pale ocean silt
   mediump float silt = smoothstep(0.45, 0.92, N.y);
-  albedo = mix(albedo, vec3(0.28, 0.29, 0.28), silt * 0.65);
+  albedo = mix(albedo, vec3(0.32, 0.33, 0.31), silt * 0.65);
 
-  mediump vec3 col = applyWaterOptics(albedo, N, vB.xyz, vB.w, vC.x, 0.0);
+  mediump vec3 col = applyWaterOpticsPBR(albedo, N, roughness, vB.xyz, worldXZ, vB.w, vC.x, 0.0);
   fragColor = vec4(col, 1.0);
 }
 `,
@@ -97,13 +113,12 @@ function buildHullLoftGeometry(lengthM: number, beamM: number, draftM: number, s
   for (let i = 0; i <= stations; i++) {
     const t = startZ01 + (endZ01 - startZ01) * (i / stations);
     const z = (t - 0.5) * lengthM;
-    // Bow taper at front (t -> 1), rounded stern (t -> 0)
     const bowFactor = Math.sin(Math.pow(Math.min(1, Math.max(0, t)), 0.72) * Math.PI);
     const halfB = beamM * 0.5 * Math.max(0.06, bowFactor);
     const depth = draftM * (0.85 + 0.15 * Math.sin(t * Math.PI));
 
     for (let j = 0; j <= rings; j++) {
-      const u = j / rings; // 0 = port gunwale -> 0.5 = keel -> 1 = stbd gunwale
+      const u = j / rings;
       const angle = (u - 0.5) * Math.PI;
       const x = Math.sin(angle) * halfB;
       const y = (1 - Math.cos(angle)) * depth * 0.8 + (u === 0 || u === 1 ? depth * 0.15 : 0);
@@ -145,7 +160,6 @@ export class HeroWreckObject {
     const rng = new DeterministicRng(spec.seed);
     const { lengthM, beamM, draftM } = spec;
 
-    // 1. Primary silhouette: Hull section(s)
     const bowGeo = buildHullLoftGeometry(lengthM, beamM, draftM, spec.broken ? 0.45 : 0.0, 1.0);
     const bowMesh = new THREE.Mesh(bowGeo, this.hullMat);
     bowMesh.rotation.z = rng.range(-0.14, 0.14);
@@ -162,7 +176,6 @@ export class HeroWreckObject {
       this.disposables.push(sternGeo);
     }
 
-    // 2. Secondary read: Superstructure decks, bridge, funnels, masts
     const deckGeo = new THREE.BoxGeometry(beamM * 0.72, draftM * 0.35, lengthM * 0.32);
     const deckMesh = new THREE.Mesh(deckGeo, this.hullMat);
     deckMesh.position.set(0, draftM * 0.95, lengthM * 0.08);
@@ -191,7 +204,6 @@ export class HeroWreckObject {
     this.group.add(mast);
     this.disposables.push(mastGeo);
 
-    // 3. Accent greebles: Instanced hull ribs, deck hatches & hanging rusticles
     const greebleGeo = new THREE.BoxGeometry(0.45, 2.2, 0.45);
     const greebleCount = 120;
     const greebles = new THREE.InstancedMesh(greebleGeo, this.greebleMat, greebleCount);
@@ -215,11 +227,13 @@ export class HeroWreckObject {
     this.disposables.push(greebleGeo);
   }
 
-  setRelativePosition(x: number, y: number, z: number, camWorldY: number) {
+  setRelativePosition(x: number, y: number, z: number, camWorldY: number, camEast: number = 0, camNorth: number = 0) {
     this.group.position.set(x, y, z);
     this.group.updateMatrix();
     this.hullMat.uniforms.uCamWorldY.value = camWorldY;
+    this.hullMat.uniforms.uCamWorldXZ.value.set(camEast, camNorth);
     this.greebleMat.uniforms.uCamWorldY.value = camWorldY;
+    this.greebleMat.uniforms.uCamWorldXZ.value.set(camEast, camNorth);
   }
 
   getMaterials(): THREE.Material[] {

@@ -1,6 +1,8 @@
 /**
  * Hidden Debug & Tuning Panel (§20.3 & v2.1 §6 / v2.2 §8).
  * Reached via 1.5s long-press on the top-right Menu button or Quick Wheel -> SYSTEM.
+ * Includes Seam / Ring View, Disturbance Field view, Quality Tier override, Exposure,
+ * God Rays, Caustics, Bloom, AO, DOF, Chromatic Aberration sliders.
  * Zero backdrop-blur (opaque surface over WebGL), touch-scrollable.
  */
 
@@ -15,7 +17,7 @@ import {
   subscribeHud,
   teleportTo,
 } from '../core/state';
-import { DeviceModeName } from '../types';
+import { DeviceModeName, QualitySetting } from '../types';
 import { triggerHaptic } from '../input/touchControls';
 
 type DebugTab = 'overlays' | 'tuning' | 'teleport' | 'soak';
@@ -85,6 +87,13 @@ export const DebugTuningPanel: React.FC<DebugTuningPanelProps> = ({
     max: number;
     step: number;
   }> = [
+    { key: 'exposure', label: 'Filmic Exposure', min: 0.6, max: 2.2, step: 0.05 },
+    { key: 'godRayIntensity', label: 'God Ray Intensity', min: 0, max: 1.8, step: 0.05 },
+    { key: 'causticIntensity', label: 'Caustic Intensity', min: 0, max: 2.2, step: 0.05 },
+    { key: 'bloomStrength', label: 'Caustic Bloom Strength', min: 0, max: 1.0, step: 0.02 },
+    { key: 'aoStrength', label: 'Screen-Space AO', min: 0, max: 1.0, step: 0.05 },
+    { key: 'dofStrength', label: 'Depth of Field', min: 0, max: 1.0, step: 0.05 },
+    { key: 'chromaticAberration', label: 'Chromatic Aberration', min: 0, max: 0.008, step: 0.0004 },
     { key: 'absorbR', label: 'Red Absorption (absorbR)', min: 0.05, max: 0.9, step: 0.01 },
     { key: 'absorbG', label: 'Green Absorption (absorbG)', min: 0.02, max: 0.4, step: 0.005 },
     { key: 'absorbB', label: 'Blue Absorption (absorbB)', min: 0.01, max: 0.2, step: 0.002 },
@@ -97,6 +106,9 @@ export const DebugTuningPanel: React.FC<DebugTuningPanelProps> = ({
     { key: 'verticalExag', label: 'Vertical Exaggeration', min: 0.5, max: 2.5, step: 0.1 },
     { key: 'darknessFidelity', label: 'Abyss Darkness Fidelity', min: 0, max: 1.0, step: 0.05 },
   ];
+
+  const sc = hud.governor.spawnedCounts;
+  const totalSpawned = sc.rocks + sc.corals + sc.kelp + sc.small + sc.impostors + sc.fish;
 
   return (
     <div
@@ -113,7 +125,7 @@ export const DebugTuningPanel: React.FC<DebugTuningPanelProps> = ({
           <div>
             <h2 className="text-base font-bold text-white">Engineering Tuning & Diagnostics</h2>
             <p className="text-xs font-mono-tabular text-slate-400">
-              {hud.governor.fps} fps · {hud.governor.mode} · scale {hud.governor.renderScale} · N={hud.governor.clipmapN}
+              {hud.governor.fps} fps · {hud.governor.activeQuality} ({hud.governor.computeBackend}) · N={hud.governor.clipmapN} · instances {totalSpawned}
             </p>
           </div>
           <button
@@ -158,10 +170,13 @@ export const DebugTuningPanel: React.FC<DebugTuningPanelProps> = ({
                 {(
                   [
                     { key: 'perfGraph', label: 'Perf & Photon Overlay' },
+                    { key: 'seamView', label: 'Seam / Ring Boundary View' },
+                    { key: 'disturbanceView', label: 'Disturbance Field View' },
+                    { key: 'wireframe', label: 'Terrain Wireframe' },
                     { key: 'scaleCubes', label: '1m / 10m Scale Cubes' },
                     { key: 'torchGizmo', label: 'Torch Cone Gizmo' },
                     { key: 'pointerVis', label: 'Touch Pointer Vis' },
-                    { key: 'wireframe', label: 'Terrain Wireframe' },
+                    { key: 'disablePost', label: 'Disable Post-FX' },
                     { key: 'disableMicroDetail', label: 'Disable Micro Detail' },
                     { key: 'disableSnow', label: 'Disable Marine Snow' },
                     { key: 'disableTorchVolume', label: 'Disable Torch Volume' },
@@ -183,7 +198,32 @@ export const DebugTuningPanel: React.FC<DebugTuningPanelProps> = ({
               </div>
 
               <div className="space-y-2 pt-2 border-t border-white/10">
-                <div className="text-xs font-semibold text-slate-300">Force Redmi Device Budget Mode</div>
+                <div className="flex items-center justify-between text-xs font-semibold text-slate-300">
+                  <span>Visual Quality Tier (Detected: {governor.gpuInfo.detectedTier})</span>
+                  <span className="font-mono-tabular text-emerald-300">{governor.gpuInfo.rendererName.slice(0, 36)}</span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {(['Auto', 'Low', 'Medium', 'High'] as QualitySetting[]).map((q) => (
+                    <button
+                      key={q}
+                      onClick={() => {
+                        governor.setQualitySetting(q);
+                        refresh();
+                      }}
+                      className={`min-h-[48px] rounded-xl text-xs font-semibold ${
+                        governor.qualitySetting === q
+                          ? 'bg-sky-600 text-white'
+                          : 'bg-slate-900 text-slate-300 border border-white/10'
+                      }`}
+                    >
+                      {q === 'Auto' ? `Auto (${governor.activeQuality})` : q}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-2 border-t border-white/10">
+                <div className="text-xs font-semibold text-slate-300">Force Device Budget Mode</div>
                 <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
                   {(['Balanced', 'Detail', 'Max', 'Cool'] as DeviceModeName[]).map((m) => (
                     <button
@@ -215,6 +255,10 @@ export const DebugTuningPanel: React.FC<DebugTuningPanelProps> = ({
                     {governor.frozen ? 'Governor FROZEN' : 'Governor AUTO'}
                   </button>
                 </div>
+              </div>
+
+              <div className="bg-black border border-white/10 rounded-xl p-3 font-mono-tabular text-[11px] text-slate-300">
+                Spawned Layers: rocks {sc.rocks} · corals {sc.corals} · kelp {sc.kelp} · small {sc.small} · impostors {sc.impostors} · fish {sc.fish} · disturbance {(hud.governor.disturbanceIntensity * 100).toFixed(0)}%
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-white/10">
@@ -278,7 +322,7 @@ export const DebugTuningPanel: React.FC<DebugTuningPanelProps> = ({
                     <div className="flex justify-between text-xs">
                       <span className="text-slate-300">{s.label}</span>
                       <span className="font-mono-tabular text-sky-300">
-                        {Number(CONFIG[s.key]).toFixed(3)}
+                        {Number(CONFIG[s.key]).toFixed(s.step < 0.001 ? 4 : 3)}
                       </span>
                     </div>
                     <input
@@ -353,6 +397,7 @@ export const DebugTuningPanel: React.FC<DebugTuningPanelProps> = ({
                 <div className="flex flex-wrap gap-2">
                   {[
                     { name: "Dean's Surface", lat: 23.10639, lon: -75.00861, depth: -30.48 },
+                    { name: "Dean's Breaching (-0.2m)", lat: 23.10639, lon: -75.00861, depth: -0.2 },
                     { name: "Dean's 150m Shaft", lat: 23.10639, lon: -75.00861, depth: 150 },
                     { name: 'Challenger Deep', lat: 11.373, lon: 142.591, depth: 10840 },
                     { name: 'RMS Titanic', lat: 41.73, lon: -49.95, depth: 3765 },

@@ -343,11 +343,11 @@ export const TouchHud: React.FC<TouchHudProps> = ({
         >
           <div>
             {hud.governor.fps} fps (target {hud.governor.targetFps} @ {hud.governor.tickHz}Hz) ·{' '}
-            {hud.governor.bottleneck} · {hud.governor.mode} (scale {hud.governor.renderScale})
+            {hud.governor.activeQuality} ({hud.governor.qualitySetting}) · scale {hud.governor.renderScale}
           </div>
           <div>
-            frame {hud.governor.emaFrameMs.toFixed(1)}ms · submit {hud.governor.emaSubmitMs.toFixed(1)}ms
-            {hud.governor.throttled ? ' · THROTTLED' : ''}
+            {hud.governor.computeBackend} · frame {hud.governor.emaFrameMs.toFixed(1)}ms · submit{' '}
+            {hud.governor.emaSubmitMs.toFixed(1)}ms{hud.governor.throttled ? ' · THROTTLED' : ''}
           </div>
           <div>
             tris {hud.governor.triangles.toLocaleString()} · calls {hud.governor.calls} · N={hud.governor.clipmapN} ·
@@ -355,7 +355,12 @@ export const TouchHud: React.FC<TouchHudProps> = ({
           </div>
           <div>
             cell0 {(hud.governor.cell0Meters * 100).toFixed(1)}cm · omni {hud.governor.reachOmni.toFixed(0)}m · cone{' '}
-            {hud.governor.reachCone.toFixed(0)}m
+            {hud.governor.reachCone.toFixed(0)}m · disturb {(hud.governor.disturbanceIntensity * 100).toFixed(0)}%
+          </div>
+          <div>
+            spawned: R{hud.governor.spawnedCounts.rocks} C{hud.governor.spawnedCounts.corals} K
+            {hud.governor.spawnedCounts.kelp} S{hud.governor.spawnedCounts.small} I
+            {hud.governor.spawnedCounts.impostors} F{hud.governor.spawnedCounts.fish}
           </div>
         </div>
       )}

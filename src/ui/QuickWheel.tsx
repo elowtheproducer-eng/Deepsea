@@ -2,11 +2,13 @@
  * QuickWheel (§9A.2 & v2.1 §2.7)
  * - Glance bar (L1) at top with lat/lon/depth/pressure/temp/speed/FOV
  * - 6 spokes >= 56dp tap targets: LIGHT, SONAR, SPEED, VIEW, DISCOVER, SYSTEM
+ * - Includes Quality Tier selector (Auto + Low/Medium/High override) and Exposure slider
  * - Zero backdrop-blur (v2.2 §4.6), touch-scrollable, 48dp sliders + +/- steppers
  */
 
 import React, { useState, useSyncExternalStore } from 'react';
 import { Minus, Plus, X, Download } from 'lucide-react';
+import { CONFIG } from '../core/config';
 import {
   governor,
   getHudSnapshot,
@@ -14,7 +16,7 @@ import {
   STATE,
   subscribeHud,
 } from '../core/state';
-import { DeviceModeName, SpeedModeName, WaterType } from '../types';
+import { DeviceModeName, QualitySetting, SpeedModeName, WaterType } from '../types';
 import { triggerHaptic } from '../input/touchControls';
 import { usePWAInstall } from './usePWAInstall';
 
@@ -388,6 +390,45 @@ export const QuickWheel: React.FC<QuickWheelProps> = ({
 
               <div>
                 <div className="flex justify-between text-xs text-slate-300 mb-1">
+                  <span>Filmic Exposure</span>
+                  <span className="font-mono-tabular">{CONFIG.exposure.toFixed(2)}</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => {
+                      CONFIG.exposure = Math.max(0.6, CONFIG.exposure - 0.1);
+                      refresh();
+                    }}
+                    className="min-w-[48px] min-h-[48px] rounded-xl bg-slate-900 flex items-center justify-center"
+                  >
+                    <Minus className="w-4 h-4" />
+                  </button>
+                  <input
+                    type="range"
+                    min="0.6"
+                    max="2.2"
+                    step="0.05"
+                    value={CONFIG.exposure}
+                    onChange={(e) => {
+                      CONFIG.exposure = parseFloat(e.target.value);
+                      refresh();
+                    }}
+                    className="touch-slider flex-1"
+                  />
+                  <button
+                    onClick={() => {
+                      CONFIG.exposure = Math.min(2.2, CONFIG.exposure + 0.1);
+                      refresh();
+                    }}
+                    className="min-w-[48px] min-h-[48px] rounded-xl bg-slate-900 flex items-center justify-center"
+                  >
+                    <Plus className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <div className="flex justify-between text-xs text-slate-300 mb-1">
                   <span>Time of Day</span>
                   <span className="font-mono-tabular">{STATE.view.timeOfDay.toFixed(1)} h</span>
                 </div>
@@ -474,7 +515,33 @@ export const QuickWheel: React.FC<QuickWheelProps> = ({
           {activeSpoke === 'SYSTEM' && (
             <div className="space-y-3">
               <div className="space-y-1.5">
-                <span className="text-xs text-slate-400">Redmi Note 13 Pro+ Performance Mode</span>
+                <div className="flex items-center justify-between text-xs text-slate-400">
+                  <span>Visual Quality Tier (Auto: {governor.gpuInfo.detectedTier})</span>
+                  <span className="font-mono-tabular text-sky-300">{STATE.computeBackend}</span>
+                </div>
+                <div className="grid grid-cols-4 gap-2">
+                  {(['Auto', 'Low', 'Medium', 'High'] as QualitySetting[]).map((q) => (
+                    <button
+                      key={q}
+                      onClick={() => {
+                        governor.setQualitySetting(q);
+                        triggerHaptic(8);
+                        refresh();
+                      }}
+                      className={`min-h-[48px] rounded-xl text-xs font-semibold ${
+                        governor.qualitySetting === q
+                          ? 'bg-sky-600 text-white'
+                          : 'bg-slate-900 text-slate-300 border border-white/10'
+                      }`}
+                    >
+                      {q === 'Auto' ? `Auto (${governor.activeQuality})` : q}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="text-xs text-slate-400">Device Performance Mode</span>
                 <div className="grid grid-cols-4 gap-2">
                   {(['Balanced', 'Detail', 'Max', 'Cool'] as DeviceModeName[]).map((m) => (
                     <button

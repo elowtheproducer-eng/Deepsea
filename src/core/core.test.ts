@@ -5,6 +5,8 @@ import { computeExactLattice, latLonToLocalMeters, localMetersToLatLon } from '.
 import { heightAt } from '../terrain/heightfield';
 import { computeReach, speedFromSlider, sunlightBlueAtDepth } from './reach';
 import { DensityGovernor } from './governor';
+import { QUALITY_PRESETS } from './config';
+import { resolveQualityTier } from './gpuTier';
 
 test('deterministic PCG hashing & RNG never diverge', () => {
   const a = hash2(1024, -4096, WORLD_SEED);
@@ -85,7 +87,6 @@ test('DensityGovernor divisor pacing and thermal throttle detection work', () =>
   const gov = new DensityGovernor();
   gov.setMode('Balanced');
 
-  // Warm up 120Hz rAF cadence
   let t = 1000;
   for (let i = 0; i < 60; i++) {
     t += 8.333;
@@ -101,7 +102,6 @@ test('DensityGovernor divisor pacing and thermal throttle detection work', () =>
   }
   assert.equal(rendered, 60);
 
-  // Simulate baseline 10ms frames then >12% thermal creep to 16ms
   for (let i = 0; i < 50; i++) {
     gov.recordFrame(10, 2, 2000 + i * 16);
   }
@@ -110,4 +110,40 @@ test('DensityGovernor divisor pacing and thermal throttle detection work', () =>
     gov.recordFrame(16.5, 2, 3000 + i * 16);
   }
   assert.equal(gov.throttled, true);
+});
+
+test('Quality presets scale waveCount, oceanGridSegments, and spawn density monotonically', () => {
+  const low = QUALITY_PRESETS.Low;
+  const med = QUALITY_PRESETS.Medium;
+  const high = QUALITY_PRESETS.High;
+
+  assert.ok(low.waveCount < med.waveCount && med.waveCount < high.waveCount);
+  assert.ok(low.oceanGridSegments < med.oceanGridSegments && med.oceanGridSegments < high.oceanGridSegments);
+  assert.ok(low.spawnScale < med.spawnScale && med.spawnScale < high.spawnScale);
+  assert.ok(low.maxSpawnRadiusM < med.maxSpawnRadiusM && med.maxSpawnRadiusM < high.maxSpawnRadiusM);
+
+  assert.equal(resolveQualityTier('Auto', 'High'), 'High');
+  assert.equal(resolveQualityTier('Low', 'High'), 'Low');
+
+  const gov = new DensityGovernor();
+  gov.setQualitySetting('High');
+  assert.equal(gov.activeQuality, 'High');
+  assert.equal(gov.getQualityPreset().waveCount, 12);
+  gov.setQualitySetting('Low');
+  assert.equal(gov.activeQuality, 'Low');
+  assert.equal(gov.getQualityPreset().waveCount, 4);
+});
+
+test('Clipmap inner hole overlap absorbs maximum snapping offset without cracks', () => {
+  for (const N of [128, 192, 256]) {
+    const holeOverlap = 2;
+    const holeHalf = N / 4 - holeOverlap; // parent ring r hole in parent cells
+    const childHalf = N / 2; // child ring r-1 outer span in child cells
+    const holeInChildCells = holeHalf * 2;
+    const maxSnapDeltaInChildCells = 2; // ring r snaps at 2 * cell_r = 4 * cell_{r-1}; max relative shift <= 2 child cells
+    assert.ok(
+      childHalf - holeInChildCells >= maxSnapDeltaInChildCells,
+      `N=${N} overlap margin too small: childHalf=${childHalf}, hole=${holeInChildCells}`
+    );
+  }
 });

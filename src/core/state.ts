@@ -1,5 +1,5 @@
 /**
- * Non-React Mutable Simulation State + 8 Hz useSyncExternalStore Bridge (v2.1 §2.1 & §4.3).
+ * Non-React Mutable Simulation State + 8 Hz useSyncExternalStore Bridge.
  * Zero React setState inside requestAnimationFrame.
  */
 
@@ -96,10 +96,13 @@ export const STATE = {
     torchGizmo: false,
     pointerVis: false,
     wireframe: false,
+    seamView: false,
+    disturbanceView: false,
     disableMicroDetail: false,
     disableSnow: false,
     disableTorchVolume: false,
     disableActors: false,
+    disablePost: false,
   },
   nearFeature: {
     name: null as string | null,
@@ -114,12 +117,23 @@ export const STATE = {
     sunlightFraction: 0.85,
   } as Reach,
   soakLog: [] as SoakEntry[],
-  sessionStartMs: performance.now(),
+  sessionStartMs: typeof performance !== 'undefined' ? performance.now() : 0,
   triangles: 0,
   calls: 0,
   activeRings: 0,
   visibleSectors: 0,
   cell0Meters: 0.04,
+  spawnedCounts: {
+    rocks: 0,
+    corals: 0,
+    kelp: 0,
+    small: 0,
+    impostors: 0,
+    fish: 0,
+  },
+  disturbanceIntensity: 0,
+  computeBackend: governor.gpuInfo.computeBackend,
+  breachWetness: 0,
 };
 
 export function rebaseOriginIfNeeded() {
@@ -147,7 +161,7 @@ export function teleportTo(lat: number, lon: number, depthM: number) {
   STATE.cam.h = STATE.view.seaLevel - depthM;
   input.vertLatched = false;
   input.vert = 0;
-  input.lastTouchMs = performance.now();
+  input.lastTouchMs = typeof performance !== 'undefined' ? performance.now() : 0;
   notifyHudImmediate();
 }
 
@@ -156,7 +170,7 @@ export function applyDestination(dest: Destination, startAtSurface: boolean = fa
   const targetDepth = startAtSurface ? -30.48 : dest.startDepthM;
   STATE.seabedDepthM = dest.seabedDepthM;
   STATE.cam.yaw = 0;
-  STATE.cam.pitch = startAtSurface ? -0.22 : -0.14;
+  STATE.cam.pitch = startAtSurface ? -0.22 : dest.seabedDepthM < 60 ? -0.26 : -0.14;
   teleportTo(dest.lat, dest.lon, targetDepth);
 }
 
@@ -202,7 +216,7 @@ function buildSnapshot(): HudSnapshot {
     vertInput: input.vert,
     vertLatched: input.vertLatched,
     leftHanded: STATE.settings.leftHanded,
-    idleSeconds: (performance.now() - input.lastTouchMs) / 1000,
+    idleSeconds: ((typeof performance !== 'undefined' ? performance.now() : 0) - input.lastTouchMs) / 1000,
     nearFeatureName: STATE.nearFeature.name,
     nearFeatureDistM: STATE.nearFeature.distM,
     nearFeatureNote: STATE.nearFeature.note,
@@ -215,6 +229,9 @@ function buildSnapshot(): HudSnapshot {
       cell0Meters: STATE.cell0Meters,
       reachOmni: STATE.reach.omni,
       reachCone: STATE.reach.cone,
+      spawnedCounts: { ...STATE.spawnedCounts },
+      disturbanceIntensity: STATE.disturbanceIntensity,
+      computeBackend: STATE.computeBackend,
     }),
     pointers: input.pointers.slice(),
   };
@@ -232,7 +249,7 @@ export function getHudSnapshot(): HudSnapshot {
 }
 
 export function notifyHudImmediate() {
-  lastNotifyMs = performance.now();
+  lastNotifyMs = typeof performance !== 'undefined' ? performance.now() : 0;
   cachedSnapshot = buildSnapshot();
   listeners.forEach((cb) => cb());
 }

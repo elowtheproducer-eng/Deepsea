@@ -1,18 +1,31 @@
 /**
- * Thermal-Aware Density Governor & Divisor Frame Pacing (v2.2 §1, §3, §5).
+ * Thermal-Aware Density Governor, Quality Tier Coordinator & Divisor Frame Pacing.
  * - Measures display refresh tickHz (120 / 90 / 60 Hz)
  * - Enforces divisor pacing: 120Hz -> every 2nd tick (60fps), every 3rd (40fps), every 4th (30fps)
+ * - Coordinates Low/Medium/High quality presets (Auto GPU detected or manual override)
  * - Classifies CPU-bound vs GPU-bound frames and steps discrete render scales {0.85, 0.75, 0.67, 0.60}
  * - Detects >12% frame-time creep as sustained thermal throttling
  */
 
-import { DEVICE_BUDGETS } from './config';
-import { DeviceModeName, GovernorTelemetry } from '../types';
+import { DEVICE_BUDGETS, QUALITY_PRESETS } from './config';
+import { detectGpuCapabilities, resolveQualityTier } from './gpuTier';
+import {
+  DeviceModeName,
+  GovernorTelemetry,
+  GpuCapabilityInfo,
+  QualityPreset,
+  QualitySetting,
+  QualityTier,
+} from '../types';
 
 export const RENDER_SCALE_STEPS = [0.85, 0.75, 0.67, 0.60] as const;
 
 export class DensityGovernor {
   mode: DeviceModeName = 'Balanced';
+  qualitySetting: QualitySetting = 'Auto';
+  gpuInfo: GpuCapabilityInfo = detectGpuCapabilities();
+  activeQuality: QualityTier = this.gpuInfo.detectedTier;
+
   renderScale = DEVICE_BUDGETS.Balanced.initialRenderScale;
   clipmapN = DEVICE_BUDGETS.Balanced.clipmapN;
   clipmapRings = DEVICE_BUDGETS.Balanced.clipmapRings;
@@ -40,6 +53,36 @@ export class DensityGovernor {
   private fpsFrames = 0;
   private fpsWindowStart = 0;
 
+  constructor() {
+    this.applyQualityPreset(this.activeQuality);
+  }
+
+  getQualityPreset(): QualityPreset {
+    return QUALITY_PRESETS[this.activeQuality];
+  }
+
+  setQualitySetting(setting: QualitySetting) {
+    this.qualitySetting = setting;
+    this.activeQuality = resolveQualityTier(setting, this.gpuInfo.detectedTier);
+    this.applyQualityPreset(this.activeQuality);
+  }
+
+  private applyQualityPreset(tier: QualityTier) {
+    const p = QUALITY_PRESETS[tier];
+    this.clipmapN = p.clipmapN;
+    this.clipmapRings = p.clipmapRings;
+    this.beamSteps = p.beamSteps;
+    this.snowCount = p.snowCount;
+    this.caustics = tier !== 'Low' || DEVICE_BUDGETS[this.mode].caustics;
+    if (tier === 'Low') {
+      this.renderScale = 0.67;
+    } else if (tier === 'Medium') {
+      this.renderScale = 0.75;
+    } else {
+      this.renderScale = 0.85;
+    }
+  }
+
   setMode(mode: DeviceModeName) {
     this.mode = mode;
     const b = DEVICE_BUDGETS[mode];
@@ -50,6 +93,15 @@ export class DensityGovernor {
     this.beamSteps = b.beamSteps;
     this.snowCount = b.snowCount;
     this.caustics = b.caustics;
+    if (mode === 'Cool') {
+      this.activeQuality = 'Low';
+      this.qualitySetting = 'Low';
+    } else if (mode === 'Detail' || mode === 'Max') {
+      this.activeQuality = 'High';
+      this.qualitySetting = 'High';
+    } else {
+      this.activeQuality = resolveQualityTier(this.qualitySetting, this.gpuInfo.detectedTier);
+    }
     this.overBudgetFrames = 0;
     this.underBudgetFrames = 0;
     this.baselineFrameMs = 0;
@@ -169,13 +221,18 @@ export class DensityGovernor {
   }
 
   private stepUp() {
+    const preset = this.getQualityPreset();
     const budget = DEVICE_BUDGETS[this.mode];
-    if (this.clipmapN < budget.clipmapN) {
-      this.clipmapN = budget.clipmapN;
+    const targetN = Math.max(budget.clipmapN, preset.clipmapN);
+    const targetBeam = Math.max(budget.beamSteps, preset.beamSteps) as 0 | 4 | 6;
+    const targetSnow = Math.max(budget.snowCount, preset.snowCount);
+
+    if (this.clipmapN < targetN) {
+      this.clipmapN = targetN;
       return;
     }
-    if (this.beamSteps < budget.beamSteps) {
-      this.beamSteps = budget.beamSteps;
+    if (this.beamSteps < targetBeam) {
+      this.beamSteps = targetBeam;
       return;
     }
     const idx = RENDER_SCALE_STEPS.indexOf(this.renderScale as (typeof RENDER_SCALE_STEPS)[number]);
@@ -183,8 +240,8 @@ export class DensityGovernor {
       this.renderScale = RENDER_SCALE_STEPS[idx - 1];
       return;
     }
-    if (this.snowCount < budget.snowCount) {
-      this.snowCount = budget.snowCount;
+    if (this.snowCount < targetSnow) {
+      this.snowCount = targetSnow;
     }
   }
 
@@ -196,6 +253,16 @@ export class DensityGovernor {
     cell0Meters: number;
     reachOmni: number;
     reachCone: number;
+    spawnedCounts?: {
+      rocks: number;
+      corals: number;
+      kelp: number;
+      small: number;
+      impostors: number;
+      fish: number;
+    };
+    disturbanceIntensity?: number;
+    computeBackend?: 'WebGPU Compute' | 'WebGL2 GPU Ping-Pong';
   }): GovernorTelemetry {
     return {
       fps: this.measuredFps,
@@ -203,6 +270,9 @@ export class DensityGovernor {
       tickHz: this.tickHz,
       bottleneck: this.bottleneck,
       mode: this.mode,
+      qualitySetting: this.qualitySetting,
+      activeQuality: this.activeQuality,
+      computeBackend: extra.computeBackend ?? this.gpuInfo.computeBackend,
       renderScale: this.renderScale,
       emaFrameMs: this.emaFrameMs,
       emaSubmitMs: this.emaSubmitMs,
@@ -215,6 +285,15 @@ export class DensityGovernor {
       cell0Meters: extra.cell0Meters,
       reachOmni: extra.reachOmni,
       reachCone: extra.reachCone,
+      spawnedCounts: extra.spawnedCounts ?? {
+        rocks: 0,
+        corals: 0,
+        kelp: 0,
+        small: 0,
+        impostors: 0,
+        fish: 0,
+      },
+      disturbanceIntensity: extra.disturbanceIntensity ?? 0,
     };
   }
 }
